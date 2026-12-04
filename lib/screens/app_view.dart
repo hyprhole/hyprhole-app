@@ -1,18 +1,25 @@
 import 'dart:async';
+import 'dart:ui' show ImageFilter;
 
 import 'package:flutter/gestures.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 
 import '../input.dart';
 import '../models.dart';
 import '../session.dart';
+import '../system.dart';
+import 'widgets.dart';
 
-const _keyRowHeight = 46.0;
+const _keyRowHeight = 52.0;
 const _gestureBarHeight = 24.0;
 const _tapSlop = 10.0;
 const _longPress = Duration(milliseconds: 500);
+
+/// Touches starting this close to the left edge are the phone's back swipe.
+const _backEdge = 20.0;
 
 /// Modifier bits understood by the daemon's `key` message.
 const _ctrl = 4, _alt = 8, _super = 64;
@@ -20,8 +27,12 @@ const _ctrl = 4, _alt = 8, _super = 64;
 /// The fullscreen view of one desktop window: the video stream, with touches
 /// turned into pointer input and a phone keyboard turned into key input.
 class AppViewScreen extends StatefulWidget {
-  const AppViewScreen({super.key, required this.session});
+  const AppViewScreen({super.key, required this.session, this.addr, this.thumb});
   final Session session;
+
+  /// The window opened from its card, and that card's thumbnail.
+  final String? addr;
+  final Uint8List? thumb;
 
   @override
   State<AppViewScreen> createState() => _AppViewScreenState();
@@ -48,6 +59,20 @@ class _AppViewScreenState extends State<AppViewScreen> with WidgetsBindingObserv
   bool _mouseDown = false;
   bool _leaving = false;
 
+  // Real touches (setting: touch)
+  final _touchIds = TouchIds();
+  final Map<int, Offset> _moves = {}; // pointer → latest position, sent next frame
+  bool _movesScheduled = false;
+  int? _edgePointer; // a back swipe from the left edge
+  Offset _edgeStart = Offset.zero;
+
+  // The card's thumbnail, shown until the window's first frames arrive.
+  late bool _thumb = widget.thumb != null;
+  Timer? _thumbTimer;
+  late WindowChrome? _chrome = widget.session.chrome;
+  late ImeRequest? _ime = widget.session.ime;
+  bool _kbdAuto = false; // opened because the app focused a text field
+
   // Keyboard
   final _kbdCtl = TextEditingController();
   late final FocusNode _kbdFocus = FocusNode(onKeyEvent: _onHardwareKey);
@@ -67,6 +92,8 @@ class _AppViewScreenState extends State<AppViewScreen> with WidgetsBindingObserv
     WidgetsBinding.instance.addObserver(this);
     s.addListener(_maybeClose);
     s.addListener(_onSettings);
+    s.addListener(_onSession);
+    _onSession();
     _maybeClose(); // the open may already have failed
     _resetKbd();
     _kbdCtl.addListener(_onKbdChanged);
@@ -77,8 +104,14 @@ class _AppViewScreenState extends State<AppViewScreen> with WidgetsBindingObserv
     WidgetsBinding.instance.removeObserver(this);
     s.removeListener(_maybeClose);
     s.removeListener(_onSettings);
+    s.removeListener(_onSession);
     _g?.long?.cancel();
     _resetTimer?.cancel();
+    _thumbTimer?.cancel();
+    for (final ptr in [..._touchIds.pointers]) {
+      _touchEnd(ptr, Offset.zero, 'cancel');
+    }
+    setTaskDescription('Hyprhole', appBackground);
     s.leaveAppView(_token);
     _kbdCtl.dispose();
     _kbdFocus.dispose();
@@ -104,6 +137,33 @@ class _AppViewScreenState extends State<AppViewScreen> with WidgetsBindingObserv
     if (!identical(s.settings, _settings) && mounted) setState(() {});
   }
 
+  void _onSession() {
+    if (!identical(s.chrome, _chrome) && mounted) setState(() => _chrome = s.chrome);
+    if (!identical(s.ime, _ime) && mounted) {
+      // The app focused (or left) a text field: open the matching keyboard like a native app.
+      final r = s.ime;
+      setState(() => _ime = r);
+      if (r != null && r.show && !_kbdOpen) {
+        _kbdAuto = true;
+        _setKeyboard(true);
+      } else if (r != null && !r.show && _kbdOpen && _kbdAuto) {
+        _setKeyboard(false);
+      }
+    }
+    // The window is on the phone and has sent frames: fade the thumbnail out. The
+    // short wait lets the first frames of the newly opened window decode.
+    if (_thumb && _thumbTimer == null && s.pendingOpen == null && s.activeAddr == widget.addr &&
+        s.renderer.videoWidth > 0) {
+      _thumbTimer = Timer(const Duration(milliseconds: 100), () {
+        if (mounted) setState(() => _thumb = false);
+      });
+    }
+    // Android recents shows the window's title and colour, like a separate app.
+    for (final w in s.windows) {
+      if (w.addr == s.activeAddr) setTaskDescription(w.title.isEmpty ? w.cls : w.title, s.chrome?.top ?? appBackground);
+    }
+  }
+
   void _maybeClose() {
     if (!s.closeRequested || _leaving) return;
     s.closeRequested = false;
@@ -118,8 +178,57 @@ class _AppViewScreenState extends State<AppViewScreen> with WidgetsBindingObserv
   NormPoint _norm(Offset p) =>
       normalise(p.dx, p.dy, _box.width, _box.height, s.renderer.videoWidth, s.renderer.videoHeight);
 
+  bool get _touchMode => s.settings?.touch ?? true;
+
+  void _touchDown(PointerDownEvent e) {
+    if (e.position.dx < _backEdge && _edgePointer == null) {
+      _edgePointer = e.pointer;
+      _edgeStart = e.position;
+      return;
+    }
+    final id = _touchIds.down(e.pointer);
+    if (id != null) _sendTouch(id, 'down', e.localPosition);
+  }
+
+  void _touchMove(PointerMoveEvent e) {
+    if (e.pointer == _edgePointer) {
+      final d = e.position - _edgeStart;
+      if (d.dx > 60 && d.dx > d.dy.abs()) {
+        _edgePointer = null;
+        Navigator.of(context).maybePop(); // back, like the system gesture
+      }
+      return;
+    }
+    if (_touchIds[e.pointer] == null) return;
+    _moves[e.pointer] = e.localPosition;
+    if (!_movesScheduled) {
+      _movesScheduled = true;
+      SchedulerBinding.instance.scheduleFrameCallback((_) {
+        _movesScheduled = false;
+        _moves.forEach((ptr, pos) {
+          final id = _touchIds[ptr];
+          if (id != null) _sendTouch(id, 'move', pos);
+        });
+        _moves.clear();
+      });
+    }
+  }
+
+  void _touchEnd(int pointer, Offset pos, String phase) {
+    if (pointer == _edgePointer) _edgePointer = null;
+    _moves.remove(pointer);
+    final id = _touchIds.up(pointer);
+    if (id != null) _sendTouch(id, phase, pos);
+  }
+
+  void _sendTouch(int id, String phase, Offset pos) {
+    final p = _norm(pos);
+    s.send({'t': 'touch', 'id': id, 'phase': phase, 'x': p.x.clamp(0.0, 1.0), 'y': p.y.clamp(0.0, 1.0)});
+  }
+
   void _onDown(PointerDownEvent e) {
     if (e.kind == PointerDeviceKind.mouse) {
+      s.setCursor(true);
       final p = _norm(e.localPosition);
       if (e.buttons & kSecondaryMouseButton != 0) {
         s.send({'t': 'tap', 'x': p.x, 'y': p.y, 'button': 'right'});
@@ -129,6 +238,8 @@ class _AppViewScreenState extends State<AppViewScreen> with WidgetsBindingObserv
       }
       return;
     }
+    s.setCursor(false);
+    if (_touchMode) return _touchDown(e);
     _pointers.add(e.pointer);
     if (_pointers.length > 1) {
       // A second finger: treat it as scrolling and cancel any pending tap.
@@ -159,6 +270,7 @@ class _AppViewScreenState extends State<AppViewScreen> with WidgetsBindingObserv
       s.send({'t': 'move', 'x': p.x, 'y': p.y});
       return;
     }
+    if (_touchIds[e.pointer] != null || e.pointer == _edgePointer) return _touchMove(e);
     final g = _g;
     if (g == null || e.pointer != g.pointer) return;
     final pos = e.localPosition;
@@ -186,6 +298,9 @@ class _AppViewScreenState extends State<AppViewScreen> with WidgetsBindingObserv
       }
       return;
     }
+    if (_touchIds[e.pointer] != null || e.pointer == _edgePointer) {
+      return _touchEnd(e.pointer, e.localPosition, e is PointerUpEvent ? 'up' : 'cancel');
+    }
     _pointers.remove(e.pointer);
     final g = _g;
     if (g == null || _pointers.isNotEmpty) return;
@@ -201,6 +316,7 @@ class _AppViewScreenState extends State<AppViewScreen> with WidgetsBindingObserv
 
   void _onSignal(PointerSignalEvent e) {
     if (e is PointerScrollEvent) {
+      s.setCursor(true);
       final p = _norm(e.localPosition);
       s.send({'t': 'move', 'x': p.x, 'y': p.y});
       s.send({'t': 'scroll', 'dx': e.scrollDelta.dx / p.w, 'dy': e.scrollDelta.dy / p.h});
@@ -303,6 +419,7 @@ class _AppViewScreenState extends State<AppViewScreen> with WidgetsBindingObserv
   }
 
   void _setKeyboard(bool on) {
+    if (!on) _kbdAuto = false;
     setState(() {
       _kbdOpen = on;
       _sawInset = false;
@@ -358,7 +475,18 @@ class _AppViewScreenState extends State<AppViewScreen> with WidgetsBindingObserv
               return Stack(
                 fit: StackFit.expand,
                 children: [
-                  RTCVideoView(s.renderer, objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitContain),
+                  _hero(Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      RTCVideoView(s.renderer, objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitContain),
+                      if (widget.thumb != null)
+                        AnimatedOpacity(
+                          opacity: _thumb ? 1 : 0,
+                          duration: const Duration(milliseconds: 150),
+                          child: Image.memory(widget.thumb!, fit: BoxFit.cover, gaplessPlayback: true),
+                        ),
+                    ],
+                  )),
                   Listener(
                     behavior: HitTestBehavior.opaque,
                     onPointerDown: _onDown,
@@ -367,6 +495,7 @@ class _AppViewScreenState extends State<AppViewScreen> with WidgetsBindingObserv
                     onPointerCancel: _onUp,
                     onPointerSignal: _onSignal,
                     onPointerHover: (e) {
+                      if (e.kind == PointerDeviceKind.mouse) s.setCursor(true);
                       final p = _norm(e.localPosition);
                       s.send({'t': 'move', 'x': p.x, 'y': p.y});
                     },
@@ -410,9 +539,10 @@ class _AppViewScreenState extends State<AppViewScreen> with WidgetsBindingObserv
               controller: _kbdCtl,
               focusNode: _kbdFocus,
               maxLines: null,
-              keyboardType: TextInputType.multiline,
+              keyboardType: _ime?.show == true ? _ime!.keyboardType : TextInputType.multiline,
               autocorrect: false,
-              enableSuggestions: true,
+              enableSuggestions: _ime?.show != true || _ime!.suggestions,
+              textCapitalization: _ime?.show == true && _ime!.capitalize ? TextCapitalization.sentences : TextCapitalization.none,
               showCursor: false,
               enableInteractiveSelection: false,
               decoration: const InputDecoration.collapsed(hintText: ''),
@@ -422,29 +552,29 @@ class _AppViewScreenState extends State<AppViewScreen> with WidgetsBindingObserv
         Positioned(
           left: 12,
           bottom: fabBottom,
-          child: FloatingActionButton.small(
-            heroTag: null,
-            tooltip: 'Back to windows',
-            backgroundColor: Colors.white24,
-            onPressed: _leave,
-            child: const Icon(Icons.chevron_left),
-          ),
+          child: _GlassButton(tooltip: 'Back to windows', icon: Icons.chevron_left, onPressed: _leave),
         ),
         Positioned(
           right: 12,
           bottom: fabBottom,
-          child: FloatingActionButton.small(
-            heroTag: null,
-            backgroundColor: _kbdOpen ? Theme.of(context).colorScheme.primary : Colors.white24,
-            onPressed: () => _setKeyboard(!_kbdOpen),
-            child: const Icon(Icons.keyboard),
+          child: _GlassButton(
+            tooltip: 'Keyboard',
+            icon: Icons.keyboard,
+            on: _kbdOpen,
+            onPressed: () {
+              _kbdAuto = false; // opened by hand: stays open until closed by hand
+              _setKeyboard(!_kbdOpen);
+            },
           ),
         ),
         // The gesture bar floats over the window's bottom edge.
         Positioned(left: 0, right: 0, bottom: 0, child: _gestureBar(context, mq.padding.bottom)),
       ],
     );
-    return Scaffold(
+    // Bars: over the window's own top and bottom colours, or over the black frame
+    // when window borders are on. Transparent either way (edge-to-edge).
+    final chrome = f > 0 ? null : _chrome;
+    final scaffold = Scaffold(
       backgroundColor: Colors.black,
       // Fit above keyboard: the window shrinks to the space the keyboard leaves free.
       // Off: the keyboard covers the bottom of the window and the key row sits on it.
@@ -464,49 +594,88 @@ class _AppViewScreenState extends State<AppViewScreen> with WidgetsBindingObserv
               ],
             ),
     );
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: barStyle(chrome?.top ?? 0xff000000, chrome?.bottom ?? 0xff000000),
+      child: PopScope(
+        // Our own buttons set _leaving first; anything else is the back gesture.
+        onPopInvokedWithResult: (didPop, _) {
+          if (didPop && !_leaving) HapticFeedback.mediumImpact();
+        },
+        child: scaffold,
+      ),
+    );
+  }
+
+  /// The video grows out of (and shrinks back into) the card it was opened from.
+  Widget _hero(Widget child) => widget.addr == null ? child : Hero(tag: 'win-${widget.addr}', child: child);
+
+  Future<void> _paste() async {
+    final text = (await Clipboard.getData(Clipboard.kTextPlain))?.text;
+    if (text != null && text.isNotEmpty) s.paste(text);
   }
 
   Widget _keyRow(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    // All keys share the row, so every one (arrows included) is always on screen.
-    Widget key(String label, VoidCallback onTap, {bool on = false}) => Expanded(
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 5),
-        child: Material(
-          color: on ? scheme.primary : scheme.surfaceContainerHighest,
-          borderRadius: BorderRadius.circular(8),
-          child: InkWell(
-            borderRadius: BorderRadius.circular(8),
-            onTap: onTap,
-            child: Center(
-              child: FittedBox(
-                fit: BoxFit.scaleDown,
-                child: Text(label, style: TextStyle(color: on ? scheme.onPrimary : scheme.onSurface)),
+    // Scrolls sideways when the keys don't fit, so none is ever clipped or squeezed.
+    Widget key(Widget label, VoidCallback onTap, {String? semantics, bool mod = false, bool on = false}) => Semantics(
+      label: semantics,
+      button: true,
+      toggled: mod ? on : null,
+      excludeSemantics: semantics != null,
+      child: Material(
+        color: on ? kAccent : (mod ? Colors.transparent : kSurface2),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
+          side: mod && !on ? const BorderSide(color: kMuted) : BorderSide.none,
+        ),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(12),
+          onTap: () {
+            HapticFeedback.lightImpact();
+            onTap();
+          },
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minWidth: 44, minHeight: 40),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              child: Center(
+                widthFactor: 1,
+                child: IconTheme(
+                  data: IconThemeData(size: 20, color: on ? kBg : kText),
+                  child: DefaultTextStyle.merge(
+                    style: TextStyle(fontSize: 15, color: on ? kBg : kText),
+                    child: label,
+                  ),
+                ),
               ),
             ),
           ),
         ),
       ),
     );
-    Widget mod(String label, int bit) => key(label, () => setState(() => _mods ^= bit), on: _mods & bit != 0);
-    return SizedBox(
+    Widget mod(String label, int bit, {String? semantics}) =>
+        key(Text(label), () => setState(() => _mods ^= bit), semantics: semantics, mod: true, on: _mods & bit != 0);
+    final keys = [
+      key(const Text('Esc'), () => _sendKey('Escape')),
+      key(const Text('Tab'), () => _sendKey('Tab')),
+      mod('Ctrl', _ctrl),
+      mod('Alt', _alt),
+      mod('❖', _super, semantics: 'Super'),
+      key(const Text('←'), () => _sendKey('Left')),
+      key(const Text('↑'), () => _sendKey('Up')),
+      key(const Text('↓'), () => _sendKey('Down')),
+      key(const Text('→'), () => _sendKey('Right')),
+      key(const Text('Del'), () => _sendKey('Delete')),
+      key(const Icon(Icons.content_paste), _paste, semantics: 'Paste'),
+    ];
+    return Container(
       height: _keyRowHeight,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 4),
-        child: Row(
-          children: [
-            key('Esc', () => _sendKey('Escape')),
-            key('Tab', () => _sendKey('Tab')),
-            mod('Ctrl', _ctrl),
-            mod('Alt', _alt),
-            mod('Super', _super),
-            key('←', () => _sendKey('Left')),
-            key('↑', () => _sendKey('Up')),
-            key('↓', () => _sendKey('Down')),
-            key('→', () => _sendKey('Right')),
-            key('Del', () => _sendKey('Delete')),
-          ],
-        ),
+      color: kBg,
+      child: ListView.separated(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+        itemCount: keys.length,
+        separatorBuilder: (_, _) => const SizedBox(width: 8),
+        itemBuilder: (_, i) => keys[i],
       ),
     );
   }
@@ -523,7 +692,10 @@ class _AppViewScreenState extends State<AppViewScreen> with WidgetsBindingObserv
     behavior: HitTestBehavior.opaque,
     onTap: _toRecents,
     onVerticalDragUpdate: (d) {
-      if (d.primaryDelta != null && d.primaryDelta! < -6) _toRecents();
+      if (d.primaryDelta != null && d.primaryDelta! < -6 && !_leaving) {
+        HapticFeedback.mediumImpact();
+        _toRecents();
+      }
     },
     child: Container(
       height: _gestureBarHeight + safeBottom,
@@ -537,4 +709,34 @@ class _AppViewScreenState extends State<AppViewScreen> with WidgetsBindingObserv
       ),
     ),
   );
+}
+
+/// A round floating button over the video: translucent glass, accent while [on].
+class _GlassButton extends StatelessWidget {
+  const _GlassButton({required this.tooltip, required this.icon, required this.onPressed, this.on = false});
+  final String tooltip;
+  final IconData icon;
+  final VoidCallback onPressed;
+  final bool on;
+
+  @override
+  Widget build(BuildContext context) {
+    return Tooltip(
+      message: tooltip,
+      child: ClipOval(
+        child: BackdropFilter(
+          filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
+          child: Material(
+            color: on ? kAccent : const Color(0x8C14181E),
+            shape: const CircleBorder(side: BorderSide(color: kHairline)),
+            child: InkWell(
+              customBorder: const CircleBorder(),
+              onTap: onPressed,
+              child: SizedBox(width: 48, height: 48, child: Icon(icon, color: on ? kBg : kText)),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }

@@ -84,6 +84,16 @@ class Api {
     return t;
   }
 
+  /// Saves a file in the desktop's ~/Downloads; returns the path it was saved at.
+  Future<String> upload(String name, Uint8List data) async {
+    final req = http.Request('POST', url('/api/upload', {'name': name}))
+      ..headers.addAll(authHeaders)
+      ..headers['Content-Type'] = 'application/octet-stream'
+      ..bodyBytes = data;
+    final resp = await _client.send(req).then(http.Response.fromStream).timeout(const Duration(minutes: 5));
+    return ((_decode(resp) as Map)['path'] as String?) ?? name;
+  }
+
   Future<Fetched> bytes(String path, [Map<String, String>? query]) async {
     final resp = await _client.get(url(path, query), headers: authHeaders).timeout(timeout);
     if (resp.statusCode != 200) throw ApiException(resp.statusCode, 'HTTP ${resp.statusCode}');

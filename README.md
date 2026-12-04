@@ -40,21 +40,32 @@ flutter build ios --release         # macOS with Xcode only
 
 | Where | Gesture | Does |
 |---|---|---|
-| Windows (start screen) | tap a card | open that window on the phone |
+| Windows (start screen) | tap a card | open that window on the phone (it grows out of the card) |
 | App view | ‹ button, bottom left | back to Windows, and the window goes back to the PC at once |
 | Windows | grid icon | app drawer |
 | Windows | gear icon | settings (shared with the PWA), and "Forget this desktop" |
 | App drawer | tap an app | launch it on the phone |
-| App view | tap / long-press | left / right click |
-| App view | drag (one or two fingers) | scroll |
-| App view | keyboard button | phone keyboard plus Esc/Tab/Ctrl/Alt/Super/arrows/Del row |
+| App view | touch (setting "Real touch", on by default) | real touches: the app scrolls, pinch-zooms, selects and opens menus itself |
+| App view | tap / long-press (Real touch off) | left / right click |
+| App view | drag, one or two fingers (Real touch off) | scroll |
+| App view | swipe in from the left edge | back to Windows |
+| App view | keyboard button | phone keyboard plus Esc/Tab/Ctrl/Alt/Super/arrows/Del/Paste row (Paste sends the phone's clipboard) |
 | App view | tap or swipe up on the bottom bar | Windows |
 | App view | system back | back to Windows (the window goes back to the desktop) |
+| Launcher | long-press the app icon | up to 4 open desktop windows; tap one to open it |
+| Notification | tap | open its window (or Windows) |
+| Any app (Android) | Share → Hyprhole | files go to the desktop's ~/Downloads; text and links are pasted into the open window, else put on the desktop clipboard |
 
 A hardware keyboard or mouse attached to the phone also works (arrows, Ctrl/Alt
-shortcuts, clicks, wheel).
+shortcuts, clicks, wheel); the desktop pointer shows in the video only while the
+mouse is in use.
 
-The settings (window borders, fit above keyboard) are stored on the desktop, so
+While a window is open it behaves like its own app: the status and navigation bar
+icons follow its colours, Android's recents shows its title, text copied on the
+desktop lands on the phone's clipboard, and desktop notifications show up as phone
+notifications.
+
+The settings (window borders, fit above keyboard, real touch) are stored on the desktop, so
 this app and the PWA always look and behave the same. See the main repo's README.
 
 ## Code
@@ -66,6 +77,7 @@ this app and the PWA always look and behave the same. See the main repo's README
 | `lib/session.dart` | SSE window list, WebRTC peer connection, `ctl` data channel, open/launch state |
 | `lib/input.dart` | pure helpers: touch → video coordinates, keyboard text diffing, SSE parser |
 | `lib/models.dart` | data shapes from the daemon, including the shared phone settings |
+| `lib/system.dart` | phone OS integration: bar style, recents entry, quick actions, notifications, share intents |
 | `lib/screens/` | connect, pair, recents (Windows, the start screen), home (app drawer), settings, app view |
 
 The protocol follows `hyprhole/src/http.rs` and `stream.rs`; the behaviour mirrors

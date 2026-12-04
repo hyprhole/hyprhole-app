@@ -38,6 +38,7 @@ class _HomeScreenState extends State<HomeScreen> {
         actions: [IconButton(tooltip: 'Reload app list', icon: const Icon(Icons.refresh), onPressed: s.reloadApps)],
       ),
       body: SafeArea(
+        top: false,
         child: ListenableBuilder(
           listenable: s,
           builder: (context, _) {
@@ -45,56 +46,69 @@ class _HomeScreenState extends State<HomeScreen> {
             final list = s.apps.where((a) => a.matches(q)).toList();
             return Column(
               children: [
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                  child: TextField(
-                    controller: _search,
-                    onChanged: (_) => setState(() {}),
-                    onSubmitted: (_) {
-                      if (list.isNotEmpty) _launch(list.first);
-                    },
-                    textInputAction: TextInputAction.go,
-                    decoration: InputDecoration(
-                      hintText: 'Search apps',
-                      prefixIcon: const Icon(Icons.search),
-                      filled: true,
-                      border: OutlineInputBorder(borderRadius: BorderRadius.circular(28), borderSide: BorderSide.none),
-                    ),
-                  ),
-                ),
                 Expanded(
                   child: RefreshIndicator(
                     onRefresh: s.reloadApps,
                     child: GridView.builder(
-                      padding: const EdgeInsets.fromLTRB(12, 8, 12, 24),
-                      // Icon, gap and padding (72) plus two label lines that grow with the
+                      padding: const EdgeInsets.fromLTRB(12, 8, 12, 16),
+                      // Tile, gap and padding (80) plus two label lines that grow with the
                       // system text size, so long names never overflow the cell.
-                      gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(
-                        maxCrossAxisExtent: 96,
-                        mainAxisExtent: 72 + MediaQuery.textScalerOf(context).scale(34),
+                      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                        crossAxisCount: 4,
+                        mainAxisSpacing: 4,
+                        crossAxisSpacing: 4,
+                        mainAxisExtent: 80 + MediaQuery.textScalerOf(context).scale(34),
                       ),
                       itemCount: list.length,
                       itemBuilder: (context, i) {
                         final a = list[i];
-                        return InkWell(
-                          borderRadius: BorderRadius.circular(16),
+                        return Pressable(
+                          radius: 16,
+                          color: Colors.transparent,
+                          pressedColor: kSurface,
                           onTap: () => _launch(a),
                           child: Padding(
-                            padding: const EdgeInsets.all(6),
+                            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
                             child: Column(
                               children: [
-                                AppIcon(session: s, app: a),
+                                AppIcon(session: s, app: a, size: 60),
                                 const SizedBox(height: 8),
                                 Text(a.name,
                                     maxLines: 2,
                                     textAlign: TextAlign.center,
                                     overflow: TextOverflow.ellipsis,
-                                    style: Theme.of(context).textTheme.bodySmall),
+                                    style: const TextStyle(fontSize: 13, color: kText)),
                               ],
                             ),
                           ),
                         );
                       },
+                    ),
+                  ),
+                ),
+                // Search sits in the thumb zone, above the keyboard when it is up.
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+                  child: SizedBox(
+                    height: 48,
+                    child: TextField(
+                      controller: _search,
+                      onChanged: (_) => setState(() {}),
+                      onSubmitted: (_) {
+                        if (list.isNotEmpty) _launch(list.first);
+                      },
+                      textInputAction: TextInputAction.go,
+                      textAlignVertical: TextAlignVertical.center,
+                      style: const TextStyle(fontSize: 15, color: kText),
+                      decoration: InputDecoration(
+                        hintText: 'Search apps',
+                        hintStyle: const TextStyle(color: kMuted),
+                        prefixIcon: const Icon(Icons.search, color: kMuted),
+                        filled: true,
+                        fillColor: kSurface,
+                        contentPadding: EdgeInsets.zero,
+                        border: OutlineInputBorder(borderRadius: BorderRadius.circular(999), borderSide: BorderSide.none),
+                      ),
                     ),
                   ),
                 ),

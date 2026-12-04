@@ -7,23 +7,26 @@ import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:http/http.dart' as http;
 
 import 'api.dart';
 import 'input.dart';
 import 'models.dart';
+import 'system.dart';
 
 enum Conn { connecting, connected, disconnected }
 
 class Session extends ChangeNotifier {
-  Session({required this.api, required this.onToast, required this.onUnpaired}) {
+  Session({required this.api, required this.onToast, required this.onUnpaired, required this.onNotify}) {
     _init();
   }
 
   final Api api;
   final void Function(String) onToast;
   final VoidCallback onUnpaired;
+  final void Function(DesktopNotification) onNotify;
 
   final RTCVideoRenderer renderer = RTCVideoRenderer();
   List<DesktopApp> apps = [];
@@ -43,6 +46,10 @@ class Session extends ChangeNotifier {
   /// rather than an event, so an app view that opens after it was set still sees it.
   bool closeRequested = false;
 
+  /// Colours of the streamed window's top and bottom rows, once the daemon sent them.
+  WindowChrome? chrome;
+  ImeRequest? ime;
+
   bool get connected => conn == Conn.connected;
 
   RTCPeerConnection? _pc;
@@ -58,6 +65,8 @@ class Session extends ChangeNotifier {
   bool _appViewVisible = false;
   http.Client? _sse;
   bool _disposed = false;
+  bool _cursor = false;
+  String? _pendingShare;
   final Map<String, Future<Fetched?>> _icons = {};
 
   Future<void> _init() async {
@@ -106,7 +115,7 @@ class Session extends ChangeNotifier {
     }
   }
 
-  /// Change some settings (`borders`, `fit_keyboard`) for every phone.
+  /// Change some settings (`borders`, `fit_keyboard`, `touch`) for every phone.
   Future<void> updateSettings(Map<String, dynamic> patch) async {
     try {
       settings = PhoneSettings.fromJson(await api.json('PUT', '/api/settings', body: patch) as Map<String, dynamic>);
@@ -173,6 +182,7 @@ class Session extends ChangeNotifier {
           if (ev.event == 'windows') {
             final list = jsonDecode(ev.data) as List;
             windows = list.map((j) => WindowInfo.fromJson(j as Map<String, dynamic>)).toList();
+            updateQuickActions(windows);
             _notify();
           }
         }
@@ -219,6 +229,10 @@ class Session extends ChangeNotifier {
           _retry = 0;
           if (_appViewVisible && activeAddr != null) send({'t': 'open', 'addr': activeAddr});
           _flushViewport();
+          send({'t': 'cursor', 'show': _cursor});
+          final text = _pendingShare;
+          _pendingShare = null;
+          if (text != null) shareText(text);
         } else if (s == RTCDataChannelState.RTCDataChannelClosed) {
           conn = Conn.disconnected;
         }
@@ -260,9 +274,10 @@ class Session extends ChangeNotifier {
       final local = await pc.getLocalDescription();
       final vp = _viewport ?? const StreamViewport(390, 780, 3);
       _sentViewport = vp.key;
+      final hz = PlatformDispatcher.instance.views.first.display.refreshRate.round();
       final answer = await api.json('POST', '/api/session', body: {
         'offer': {'type': local!.type, 'sdp': local.sdp},
-        'viewport': vp.toJson(),
+        'viewport': {...vp.toJson(), if (hz > 0) 'hz': hz},
       }) as Map<String, dynamic>;
       if (gen != _rtcGen) return;
       await pc.setRemoteDescription(RTCSessionDescription(answer['sdp'] as String, answer['type'] as String));
@@ -335,6 +350,19 @@ class Session extends ChangeNotifier {
           closeRequested = true; // closed, or sent back to the desktop
         }
         _notify();
+      case 'chrome':
+        chrome = WindowChrome.fromJson(m) ?? chrome;
+        _notify();
+      case 'ime':
+        ime = ImeRequest.fromJson(m);
+        _notify();
+      case 'clipboard':
+        final text = m['text'];
+        if (text is String) unawaited(Clipboard.setData(ClipboardData(text: text)).catchError((_) {}));
+      case 'notify':
+        final n = DesktopNotification.fromJson(m);
+        // Not for the window already in front of the user.
+        if (!(_appViewVisible && n.addr != null && n.addr == activeAddr)) onNotify(n);
       case 'error':
         onToast('${m['message']}');
         if (pendingOpen != null) {
@@ -379,6 +407,28 @@ class Session extends ChangeNotifier {
     });
     _notify();
     return true;
+  }
+
+  /// Whether the daemon paints the mouse pointer into the video: only while a
+  /// hardware mouse is in use.
+  void setCursor(bool show) {
+    if (show == _cursor) return;
+    _cursor = show;
+    send({'t': 'cursor', 'show': show});
+  }
+
+  /// Paste [text] into the window on the phone (via the desktop clipboard).
+  void paste(String text) => send({'t': 'paste', 'text': text});
+
+  /// Text shared from another app: pasted into the open window, else put on the
+  /// desktop clipboard.
+  void shareText(String text) {
+    final open = _appViewVisible && activeAddr != null;
+    if (!send({'t': open ? 'paste' : 'clipboard', 'text': text})) {
+      _pendingShare = text; // sent once connected
+    } else if (!open) {
+      onToast('Copied to the desktop clipboard');
+    }
   }
 
   /// Send the window on the phone back to the desktop now.

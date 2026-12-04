@@ -27,6 +27,29 @@ NormPoint normalise(double px, double py, double boxW, double boxH, int videoW, 
   return NormPoint((px - ox) / w, (py - oy) / h, w, h);
 }
 
+/// Gives each finger on the screen the small touch id sent in `touch` messages:
+/// the lowest free one, reused after `up`. At most [max] fingers.
+class TouchIds {
+  static const max = 10;
+  final Map<int, int> _ids = {}; // pointer → id
+
+  /// The id of a finger that is down, or null.
+  int? operator [](int pointer) => _ids[pointer];
+
+  Iterable<int> get pointers => _ids.keys;
+
+  /// A new finger: its id, or null when [max] fingers are already down.
+  int? down(int pointer) {
+    for (var id = 0; id < max; id++) {
+      if (!_ids.containsValue(id)) return _ids[pointer] = id;
+    }
+    return null;
+  }
+
+  /// The finger lifted: its id, now free again.
+  int? up(int pointer) => _ids.remove(pointer);
+}
+
 /// What one change of the hidden text field turns into.
 class KbdDelta {
   const KbdDelta(this.backspaces, this.text, this.reset, {this.urgent = false});

@@ -1,15 +1,19 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:receive_sharing_intent/receive_sharing_intent.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'api.dart';
 import 'screens/connect.dart';
 import 'screens/recents.dart';
 import 'screens/pair.dart';
+import 'screens/widgets.dart';
 import 'session.dart';
+import 'system.dart';
 
 final messenger = GlobalKey<ScaffoldMessengerState>();
 final navigator = GlobalKey<NavigatorState>();
@@ -23,7 +27,14 @@ void toast(String msg) {
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
   SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
-  runApp(HyprholeApp(state: AppState()..load()));
+  final state = AppState()..load();
+  initQuickActions((addr) {
+    HapticFeedback.lightImpact();
+    state.openFromSystem(addr);
+  });
+  unawaited(initNotifications(state.openFromSystem));
+  initShare(state.shared);
+  runApp(HyprholeApp(state: state));
 }
 
 enum Phase { loading, connect, pair, ready }
@@ -39,6 +50,10 @@ class AppState extends ChangeNotifier {
   String host = 'Desktop';
   Session? session;
   String? error;
+
+  /// Window to open once connected ('' = just Windows), from a quick action or notification.
+  String? _wantOpen;
+  final List<SharedMediaFile> _shared = [];
 
   Future<void> load() async {
     final prefs = await SharedPreferences.getInstance();
@@ -97,7 +112,9 @@ class AppState extends ChangeNotifier {
     final old = session;
     session = null;
     navigator.currentState?.popUntil((r) => r.isFirst);
+    updateQuickActions(const []);
     if (old != null) {
+      old.removeListener(_openWanted);
       old.close();
       Future<void>.delayed(const Duration(seconds: 1), old.dispose);
     }
@@ -105,8 +122,51 @@ class AppState extends ChangeNotifier {
 
   void _startSession() {
     _endSession();
-    session = Session(api: api!, onToast: toast, onUnpaired: unpaired);
+    session = Session(api: api!, onToast: toast, onUnpaired: unpaired, onNotify: showNotification)
+      ..addListener(_openWanted);
     _go(Phase.ready);
+    unawaited(_sendShared());
+  }
+
+  /// A quick action or notification was tapped: open [addr] (null = Windows).
+  void openFromSystem(String? addr) {
+    _wantOpen = addr ?? '';
+    _openWanted();
+  }
+
+  void _openWanted() {
+    final s = session, want = _wantOpen;
+    if (s == null || want == null || !s.connected) return;
+    _wantOpen = null;
+    navigator.currentState?.popUntil((r) => r.isFirst);
+    if (want.isNotEmpty && s.openWindow(want)) pushAppView(navigator.currentContext!, s, addr: want);
+  }
+
+  /// Text and files shared from other apps (Android).
+  void shared(List<SharedMediaFile> files) {
+    if (files.isEmpty) return;
+    _shared.addAll(files);
+    sharesHandled();
+    unawaited(_sendShared());
+  }
+
+  Future<void> _sendShared() async {
+    final s = session;
+    if (s == null) return; // sent once paired
+    final files = [..._shared];
+    _shared.clear();
+    for (final f in files) {
+      if (isSharedText(f)) {
+        s.shareText(f.path);
+        continue;
+      }
+      final name = f.path.split('/').last;
+      try {
+        toast('Saved to ${await api!.upload(name, await File(f.path).readAsBytes())}');
+      } catch (e) {
+        toast('Could not send $name: $e');
+      }
+    }
   }
 
   /// The desktop no longer knows our token (revoked).
@@ -142,13 +202,29 @@ class HyprholeApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = ColorScheme.fromSeed(seedColor: const Color(0xFF7AA2F7), brightness: Brightness.dark);
+    final scheme = ColorScheme.fromSeed(seedColor: kAccent, brightness: Brightness.dark).copyWith(
+      primary: kAccent,
+      onPrimary: kBg,
+      surface: kBg,
+      onSurface: kText,
+      onSurfaceVariant: kMuted,
+      surfaceContainer: kSurface,
+      surfaceContainerHigh: kSurface,
+      surfaceContainerHighest: kSurface2,
+      outlineVariant: kHairline,
+      error: kDanger,
+    );
     return MaterialApp(
       title: 'Hyprhole',
       scaffoldMessengerKey: messenger,
       navigatorKey: navigator,
       debugShowCheckedModeBanner: false,
-      theme: ThemeData(colorScheme: scheme, useMaterial3: true, scaffoldBackgroundColor: const Color(0xFF0E0F13)),
+      theme: ThemeData(
+        colorScheme: scheme,
+        useMaterial3: true,
+        scaffoldBackgroundColor: kBg,
+        appBarTheme: const AppBarTheme(backgroundColor: kBg, surfaceTintColor: Colors.transparent),
+      ),
       home: ListenableBuilder(
         listenable: state,
         builder: (context, _) => switch (state.phase) {
