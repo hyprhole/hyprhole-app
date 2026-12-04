@@ -33,6 +33,7 @@ flutter build ios --release         # macOS with Xcode only
 ## Use
 
 1. Run `hyprholed` on the desktop (see the main repo's `install.sh`).
+   The desktop side is tested on [Omarchy](https://omarchy.org).
 2. Open the app and enter the desktop's address: a LAN IP, a Tailscale name, or a
    full URL. Port 7878 is assumed when none is given.
 3. Tap **Pair** and type the 6-digit code that pops up on the desktop.
