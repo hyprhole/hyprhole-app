@@ -5,6 +5,9 @@ your phone as fullscreen, phone-sized apps. It talks to the same `hyprholed` dae
 as the PWA and does the same things: the Windows screen with live thumbnails, the app
 drawer, and the fullscreen app view (H.264 over WebRTC, touch and keyboard sent back as input).
 
+> **Untested.** These apps build in CI but haven't been tested on real phones. The
+> PWA served by the daemon is what's used and tested day to day; use that if in doubt.
+
 Unlike the PWA it needs no HTTPS to install, and the pairing token is kept in the
 platform keystore (`flutter_secure_storage`) and sent as `Authorization: Bearer`.
 
